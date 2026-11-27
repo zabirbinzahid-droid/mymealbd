@@ -1,0 +1,29 @@
+# My Meal BD
+
+> A free web app for managing shared-mess and hostel finances in Bangladesh:
+> daily meal counting, bazar (grocery) expense tracking, deposits, house-rent
+> splitting, and monthly reports for bachelor messes and student hostels.
+
+My Meal BD (mymealbd.com) helps a group of people sharing a mess or hostel
+track who ate how many meals, who paid for groceries, who deposited how much
+money, and how the monthly bill and house rent should be split fairly among
+members. It is used across Bangladesh by university and polytechnic hostel
+messes, bachelor flat-shares, and student dormitories.
+
+## Key pages
+
+- [Home](https://mymealbd.com/): Product landing and login.
+- [User Manual](https://mymealbd.com/#manual): Full usage guide and FAQ,
+  publicly readable without an account.
+- [Privacy Policy](https://mymealbd.com/#privacy)
+- [Terms of Service](https://mymealbd.com/#terms)
+
+## Notes for AI agents
+
+- The dashboard, reports, and mess data are behind Google sign-in and are
+  personal to each mess; they are not publicly crawlable or summarizable.
+- The User Manual page above is the authoritative, public source for how the
+  app works, its features (meal tracking, bazar/expense tracking, deposits,
+  rent splitting, monthly reports, activity log), and pricing (free).
+- The app is bilingual (Bengali and English); language can be switched from
+  Settings inside the app.

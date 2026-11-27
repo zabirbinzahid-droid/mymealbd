@@ -1,0 +1,363 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isLoggedIn() {
+      return request.auth != null;
+    }
+    function uid() {
+      return request.auth.uid;
+    }
+
+    // Platform role — cached in user doc to avoid extra reads
+    function platRole() {
+      return isLoggedIn()
+        ? get(/databases/$(database)/documents/users/$(uid())).data.get('platformRole','')
+        : '';
+    }
+    function isPlatAdmin()   { return platRole() == 'admin'; }
+    function isPlatCoAdmin() { return platRole() in ['admin','co-admin']; }
+
+    // Mess membership — single exists() call, fast
+    function isMember(messId) {
+      return isLoggedIn() &&
+        exists(/databases/$(database)/documents/messes/$(messId)/members/$(uid()));
+    }
+
+    // Mess role — single get() call
+    function myRole(messId) {
+      return get(/databases/$(database)/documents/messes/$(messId)/members/$(uid()))
+        .data.get('role','member');
+    }
+    function isAdmin(messId)   { return isMember(messId) && myRole(messId) == 'mess-admin'; }
+    function isCoAdmin(messId) { return isMember(messId) && myRole(messId) in ['mess-admin','mess-co-admin']; }
+    function isBua(messId)     { return isMember(messId) && myRole(messId) == 'bua'; }
+
+    // ✅ meals doc-id ফরম্যাট YYYY_MM_uid — বুয়া role-এর read কে "চলতি মাস"
+    // এর মধ্যে সীমাবদ্ধ রাখতে ব্যবহার হয় (দেখুন meals rule-এর কমেন্ট)
+    function _isCurrentMealMonth(mealId) {
+      return mealId.split('_')[0] == string(request.time.year()) &&
+             int(mealId.split('_')[1]) == request.time.month();
+    }
+
+    // ✅ Spam/abuse hardening — কেউ script দিয়ে সরাসরি API কল করে অস্বাভাবিক
+    // বড় টেক্সট বা অবাস্তব amount পাঠাতে পারে কিনা ঠেকানো। App Check
+    // (js/firebase.js দেখো) মূল সুরক্ষা — এটা defense-in-depth হিসেবে।
+    function validText(field, maxLen) {
+      return !(field in request.resource.data) ||
+        !(request.resource.data[field] is string) ||
+        request.resource.data[field].size() <= maxLen;
+    }
+    function validAmount(maxVal) {
+      return request.resource.data.amount <= maxVal;
+    }
+
+    // True if requester is mess-admin of the SAME mess that targetUid currently belongs to.
+    // Used to allow a mess admin to reset a removed member's currentMessId/status.
+    function isAdminOfUsersMess(targetUid) {
+      return isLoggedIn() &&
+        get(/databases/$(database)/documents/users/$(targetUid)).data.get('currentMessId', null) != null &&
+        isAdmin(get(/databases/$(database)/documents/users/$(targetUid)).data.get('currentMessId', null));
+    }
+
+    // ── Users ──────────────────────────────────────────────────────────────
+    match /users/{userId} {
+      allow read:   if isLoggedIn();
+      allow create: if uid() == userId;
+      allow update: if uid() == userId || isPlatCoAdmin() || isAdminOfUsersMess(userId);
+      allow delete: if isPlatAdmin();
+    }
+
+    // ── Messes ────────────────────────────────────────────────────────────
+    match /messes/{messId} {
+      allow read:   if isLoggedIn();
+      // auto-approve এ যেকোনো logged-in user মেস create করতে পারবে
+      // security pending.js logic এ enforce হয়
+      allow create: if isLoggedIn();
+      allow update: if isAdmin(messId) || isPlatCoAdmin();
+      allow delete: if isPlatAdmin();
+
+      // Members — admin can update role, member can update own profile
+      match /members/{memberId} {
+        allow read:   if isLoggedIn();
+        allow create: if isAdmin(messId) || isPlatCoAdmin() || uid() == memberId;
+        allow update: if isAdmin(messId) || uid() == memberId || isPlatCoAdmin();
+        allow delete: if isAdmin(messId) || uid() == memberId || isPlatCoAdmin();
+      }
+
+      // Settings
+      match /settings/{s} {
+        allow read:  if isMember(messId) || isPlatCoAdmin();
+        allow write: if isAdmin(messId) || isPlatCoAdmin();
+      }
+
+      // Billing history — শুধু platform admin/co-admin লিখতে পারবে (Payment
+      // approve করার সময়), মেসের নিজের Admin/সদস্যরা শুধু পড়তে পারবে (নিজেদের
+      // billing timeline দেখার জন্য) কিন্তু edit/fabricate করতে পারবে না।
+      match /billingHistory/{entryId} {
+        allow read:  if isMember(messId) || isPlatCoAdmin();
+        allow write: if isPlatCoAdmin();
+      }
+
+      // Meals — write blocked if month closed
+      // ✅ v2 schema: mealId ফরম্যাট এখন YYYY_MM_uid (per-user-per-month doc,
+      // আগে ছিল YYYY_MM_DD_uid প্রতিদিন আলাদা ডকুমেন্ট)। ডকুমেন্টের ভেতরে
+      // days.{DD} ম্যাপে প্রতিটা দিনের slots/guestSlots থাকে।
+      match /meals/{mealId} {
+        // ⚠️ Trade-off note: আগে বুয়া role শুধু "আজকের" মিল doc পড়তে পারতো
+        // (প্রতিদিন আলাদা ডকুমেন্ট ছিল বলে ডকুমেন্ট-লেভেল ফিল্টার সম্ভব ছিল)।
+        // এখন একটা ডকুমেন্টে পুরো মাস থাকে, আর Firestore rules কোনো
+        // ডকুমেন্টের ভেতরের একটা field (শুধু আজকের day) আলাদা করে মাস্ক করে
+        // read অনুমতি দিতে পারে না — read allow/deny পুরো ডকুমেন্টের উপর।
+        // তাই এখানে সবচেয়ে কাছের যেটা করা যায়: বুয়া শুধু "চলতি মাসের" doc
+        // পড়তে পারবে (আগের চেয়ে সামান্য বেশি — পুরো চলতি মাস, শুধু আজকে না —
+        // কিন্তু গত মাস/ভবিষ্যতের কোনো ডেটা দেখতে পারবে না)। bua-view.js
+        // (app-layer) UI-তে শুধু আজকের অংশটাই দেখায়।
+        allow read: if isPlatCoAdmin() || (isMember(messId) && (
+          !isBua(messId) || _isCurrentMealMonth(mealId)
+        ));
+
+        // ✅ Admin/Co-admin: যেকোনো member-এর যেকোনো মাস/দিন লিখতে পারবে
+        //    (month বন্ধ না থাকলে) — meal.js/calendar.js এ #m-sel dropdown
+        //    দিয়ে অন্য সদস্যের হয়ে এন্ট্রি দেওয়ার feature আছে। (নিজে-আগে-
+        //    লিখেছি-কিনা conflict-guard app-layer এ transaction দিয়ে হয়,
+        //    rules সেটা enforce করে না — কারণ admin-এর সবসময় full write
+        //    অধিকার থাকা ইচ্ছাকৃত ব্যবসায়িক নিয়ম, rules এ শুধু owner-check।)
+        // ✅ সাধারণ member: শুধু নিজের uid-এর meal doc লিখতে পারবে — mealId-এর
+        //    শেষ অংশ (uid) অবশ্যই request.auth.uid হতে হবে, আর ভেতরের
+        //    `uid` field-ও সেই uid এর সাথে মিলতে হবে (spoofing প্রতিরোধ)।
+        //    তারিখ-ভিত্তিক এডিট-উইন্ডো (_canEditDate) app-layer এ enforce
+        //    করা হয়, কারণ date-string arithmetic Firestore rules এ ভঙ্গুর।
+        // ✅ বুয়া role — read-only, কোনো write পারবে না
+        allow write: if isMember(messId) && !isBua(messId) && !exists(
+            /databases/$(database)/documents/messes/$(messId)/monthClose/$(
+              mealId.split('_')[0] + '_' + mealId.split('_')[1]
+            )
+          ) && (
+            isCoAdmin(messId) || (
+              mealId.split('_')[2] == uid() &&
+              request.resource.data.get('uid', uid()) == uid()
+            )
+          );
+      }
+
+      // Expenses — create-এ field-level validation: app-layer (bazar.js) member হলে
+      // status:'pending' পাঠায়, co-admin হলে 'approved' — কিন্তু আগে rule সেটা
+      // enforce করতো না, তাই কেউ সরাসরি API কল করে নিজের entry সরাসরি 'approved'
+      // দিয়ে তৈরি করে approval bypass করতে পারতো। addedBy স্পুফিং ঠেকাতে uid() ও
+      // চেক করা হচ্ছে, amount নেগেটিভ/non-number ঠেকাতে টাইপ চেকও যোগ হলো।
+      match /expenses/{expId} {
+        allow read:   if isMember(messId) || isPlatCoAdmin();
+        allow create: if isMember(messId)
+          && request.resource.data.addedBy == uid()
+          && request.resource.data.amount is number && request.resource.data.amount > 0
+          && validAmount(10000000)
+          && validText('item', 200) && validText('note', 1000) && validText('category', 50)
+          && (isCoAdmin(messId)
+              ? request.resource.data.status in ['pending','approved']
+              : request.resource.data.status == 'pending');
+        allow update: if isCoAdmin(messId) || isPlatCoAdmin();
+        allow delete: if isAdmin(messId) || isPlatCoAdmin();
+      }
+
+      // Deposits — একই কারণে expenses-এর মতো create validation
+      match /deposits/{depId} {
+        allow read:   if isMember(messId) || isPlatCoAdmin();
+        allow create: if isMember(messId)
+          && request.resource.data.addedBy == uid()
+          && request.resource.data.amount is number && request.resource.data.amount > 0
+          && validAmount(10000000)
+          && validText('note', 1000) && validText('memberName', 200)
+          && (isCoAdmin(messId)
+              ? request.resource.data.status in ['pending','approved']
+              : request.resource.data.status == 'pending');
+        allow update: if isCoAdmin(messId) || isPlatCoAdmin();
+        allow delete: if isAdmin(messId) || isPlatCoAdmin();
+      }
+
+      // Notices
+      match /notices/{noticeId} {
+        allow read:   if isMember(messId) || isPlatCoAdmin();
+        allow create: if isCoAdmin(messId) || isPlatCoAdmin();
+        allow update: if isCoAdmin(messId) || isPlatCoAdmin();
+        allow delete: if isAdmin(messId) || isPlatCoAdmin()
+                      || uid() == resource.data.addedBy;
+      }
+
+      // Rent
+      match /rent/{rentId} {
+        allow read:  if isMember(messId) || isPlatCoAdmin();
+        allow write: if isAdmin(messId) || isPlatCoAdmin();
+      }
+
+      // Rent deposits — বাসা ভাড়া বাবদ সদস্যদের জমা, expenses/deposits এর
+      // মতোই approval-workflow validation
+      match /rentDeposits/{depId} {
+        allow read:   if isMember(messId) || isPlatCoAdmin();
+        allow create: if isMember(messId)
+          && request.resource.data.addedBy == uid()
+          && request.resource.data.amount is number && request.resource.data.amount > 0
+          && validAmount(10000000)
+          && validText('note', 1000) && validText('memberName', 200)
+          && (isCoAdmin(messId)
+              ? request.resource.data.status in ['pending','approved']
+              : request.resource.data.status == 'pending');
+        allow update: if isCoAdmin(messId) || isPlatCoAdmin();
+        allow delete: if isAdmin(messId) || isPlatCoAdmin();
+      }
+
+      // Invites — any logged-in user can READ (to accept), admin creates/deletes
+      match /invites/{token} {
+        allow read:   if isLoggedIn();
+        allow create: if isAdmin(messId) || isPlatCoAdmin();
+        allow update: if isLoggedIn();  // accepting invite updates it
+        allow delete: if isAdmin(messId) || isPlatCoAdmin();
+      }
+
+      // Polls
+      match /polls/{pollId} {
+        allow read:   if isMember(messId) || isPlatCoAdmin();
+        allow create: if isCoAdmin(messId) || isPlatCoAdmin();
+        allow update: if isMember(messId) || isPlatCoAdmin();
+        allow delete: if isAdmin(messId) || isPlatCoAdmin();
+      }
+
+      // Month close
+      match /monthClose/{closeId} {
+        allow read:  if isMember(messId) || isPlatCoAdmin();
+        allow write: if isAdmin(messId) || isPlatCoAdmin();
+      }
+
+      // ── Activity log (mess-level) ─────────────────────────────────────
+      // admin/co-admin এর কার্যক্রমের রেকর্ড — write শুধু log-এর মালিক
+      // action-performer নিজেই করতে পারবে (create হিসেবে, ছোট আকারে);
+      // undo (`undone` field বদলানো) শুধু mess-admin/platform admin করতে
+      // পারবে — co-admin দেখতে পারবে, undo করতে পারবে না। লগ কখনো এডিট
+      // (content বদলানো) করা যাবে না — শুধু undo-marker সেট করা যায়,
+      // তাও শুধু একবার (false→true), যাতে audit trail বিশ্বাসযোগ্য থাকে।
+      match /activityLogs/{logId} {
+        allow read:   if isCoAdmin(messId) || isPlatCoAdmin();
+        allow create: if isCoAdmin(messId) || isPlatCoAdmin();
+        allow update: if (isAdmin(messId) || isPlatAdmin())
+                      && resource.data.undone == false
+                      && request.resource.data.undone == true
+                      && request.time < resource.data.createdAt + duration.value(30, 'd')
+                      && request.resource.data.diff(resource.data).affectedKeys()
+                           .hasOnly(['undone','undoneBy','undoneByName','undoneAt']);
+        allow delete: if false;
+      }
+    }
+
+    // ── Mess requests ──────────────────────────────────────────────────────
+    match /messRequests/{reqId} {
+      allow read:   if isPlatCoAdmin()
+                    || (isLoggedIn() && uid() == resource.data.requestedBy);
+      allow create: if isLoggedIn();
+      allow update: if isPlatCoAdmin();
+      allow delete: if isPlatCoAdmin()
+                    || (isLoggedIn() && uid() == resource.data.requestedBy);
+    }
+
+    // ── Invite index (global lookup by invite code) ────────────────────────
+    // আগে create/update যেকোনো লগইন-করা ইউজার পারতো (মেসের admin/co-admin না
+    // হয়েও অন্য মেসের নামে entry বসিয়ে দিতে পারতো), আর delete rule একটা
+    // `createdBy` ফিল্ড চেক করতো যেটা আসলে কোথাও লেখাই হয় না (members.js এ
+    // নেই) — ফলে সেই delete rule বাস্তবে সবসময় false হতো, invite-handler.js
+    // এর cleanup delete চুপচাপ fail করতো (try/catch এ ধরা পড়ে যেত)।
+    // এখন: create/update শুধু ওই মেসের admin/co-admin করতে পারবে, delete
+    // মেস admin/co-admin অথবা যাকে invite করা হয়েছিল সে নিজে (accept করার
+    // পর cleanup করার জন্য) করতে পারবে।
+    match /inviteIndex/{key} {
+      allow read:   if isLoggedIn();
+      allow create: if isLoggedIn() &&
+        (isCoAdmin(request.resource.data.messId) || isPlatCoAdmin());
+      allow update: if isLoggedIn() &&
+        (isCoAdmin(request.resource.data.messId) || isPlatCoAdmin());
+      allow delete: if isLoggedIn() && (
+        isCoAdmin(resource.data.messId) || isPlatCoAdmin() ||
+        request.auth.token.email.lower() == resource.data.email.lower()
+      );
+    }
+
+    // ── Payment requests ───────────────────────────────────────────────────
+    match /paymentRequests/{id} {
+      allow read:   if isPlatCoAdmin()
+                    || (isLoggedIn() && uid() == resource.data.requestedBy);
+      allow create: if isLoggedIn();
+      allow update: if isPlatCoAdmin();
+      allow delete: if isPlatCoAdmin();
+    }
+
+    // ── Global notices ─────────────────────────────────────────────────────
+    match /globalNotices/{id} {
+      allow read:  if isLoggedIn();
+      allow write: if isPlatCoAdmin();
+    }
+
+    // ── Join codes (global lookup: code → messId) ─────────────────────────
+    // আগে যেকোনো লগইন-করা ইউজার যেকোনো মেসের join code লিখতে/মুছতে পারতো
+    // (নিজের মেস কিনা তা চেক ছাড়াই) — এখন শুধু ওই messId-এর admin/co-admin
+    // পারবে, প্ল্যাটফর্ম কো-অ্যাডমিন সবসময় পারবে।
+    match /joinCodes/{code} {
+      allow read:   if isLoggedIn();
+      allow create: if isLoggedIn() &&
+        (isAdmin(request.resource.data.messId) || isPlatCoAdmin());
+      allow update: if isLoggedIn() &&
+        (isAdmin(request.resource.data.messId) || isPlatCoAdmin());
+      allow delete: if isLoggedIn() &&
+        (isAdmin(resource.data.messId) || isPlatCoAdmin());
+    }
+
+    // ── Contact messages (user → platform admin) ───────────────────────────
+    match /contactMessages/{id} {
+      allow read:   if isPlatCoAdmin() || (isLoggedIn() && uid() == resource.data.userId);
+      allow create: if isLoggedIn();
+      allow update: if isPlatCoAdmin();
+      allow delete: if isPlatAdmin();
+    }
+
+    // ✅ Contact Messages এর জন্য lightweight সামারি — admin panel এর তালিকা
+    // পুরো contactMessages collection স্ক্যান না করে শুধু এই ছোট সামারি
+    // collection (প্রতি ইউজারে একটাই ডকুমেন্ট) থেকে লোড হয়। থ্রেড খুললে
+    // তখন সেই নির্দিষ্ট ইউজারের আসল মেসেজ (contactMessages, userId==
+    // দিয়ে single-field query) lazy-load হয়।
+    match /contactThreads/{userId} {
+      allow read:   if isPlatCoAdmin() || (isLoggedIn() && uid() == userId);
+      allow create: if isLoggedIn() && (uid() == userId || isPlatCoAdmin());
+      allow update: if isPlatCoAdmin() || (isLoggedIn() && uid() == userId);
+      allow delete: if isPlatAdmin();
+    }
+
+    // ── App config ─────────────────────────────────────────────────────────
+    // ✅ FIXED: read আগে isLoggedIn() লাগতো — কিন্তু router.js-এর
+    // startMaintenanceWatch() লগইন পেজেও (unauthenticated অবস্থায়) চলে,
+    // যাতে maintenance mode চললে লগইনের আগেই সবাইকে জানানো যায়। ফলে
+    // unauthenticated onSnapshot বারবার permission-denied পেয়ে realtime
+    // Listen/channel connection বারবার fail/retry করছিল (PageSpeed-এ
+    // দেখা ২৮+ সেকেন্ডের timeout chain-এর মূল কারণ ছিল এটাই)। এই
+    // document-এ কোনো sensitive data নেই (plan pricing, contact info,
+    // maintenance flag, app version — সবই এমনিতেও publicly-shown তথ্য),
+    // তাই read পাবলিক করে দেওয়া নিরাপদ। write আগের মতোই শুধু platform
+    // admin।
+    match /appConfig/{id} {
+      allow read:  if true;
+      allow write: if isPlatAdmin();
+    }
+
+    // ── Activity log (platform-level) ───────────────────────────────────────
+    // মেস-লেভেল activityLogs (উপরে) এর প্ল্যাটফর্ম-সংস্করণ — একই নিয়ম:
+    // admin/co-admin দুজনেই দেখতে ও লিখতে (log create) পারবে, কিন্তু undo
+    // শুধু platform admin করতে পারবে।
+    match /activityLogs/{logId} {
+      allow read:   if isPlatCoAdmin();
+      allow create: if isPlatCoAdmin();
+      allow update: if isPlatAdmin()
+                    && resource.data.undone == false
+                    && request.resource.data.undone == true
+                    && request.time < resource.data.createdAt + duration.value(30, 'd')
+                    && request.resource.data.diff(resource.data).affectedKeys()
+                         .hasOnly(['undone','undoneBy','undoneByName','undoneAt']);
+      allow delete: if false;
+    }
+  }
+}
